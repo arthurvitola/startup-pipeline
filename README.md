@@ -1,6 +1,6 @@
 # Startup Pipeline (CNPJ ETL)
 
-An automated, PEP 8–compliant Python ETL pipeline that identifies likely startups opened in Brazil within a given date range using public Brazilian Federal Revenue (RFB) CNPJ data.
+An automated Python ETL pipeline that identifies likely startups opened in Brazil within a given date range using public Brazilian Federal Revenue (RFB) CNPJ data.
 
 Currently powered by **Parquet** mirrors hosted on **Hugging Face** (`cnpjaberto/cnpj-dados-receita-brasil-2026-10`) for fast, reliable, low-memory processing via **PyArrow** and **Pandas**, with zero dependency on Google Cloud or unstable government HTTP servers.
 
