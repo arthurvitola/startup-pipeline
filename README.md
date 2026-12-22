@@ -1,98 +1,93 @@
-# Startup Pipeline (CNPJ ETL)
+# Startup Discovery ETL Pipeline
 
-An automated Python ETL pipeline that identifies likely startups opened in Brazil within a given date range using public Brazilian Federal Revenue (RFB) CNPJ data.
+A Python ETL pipeline that extracts Brazilian Federal Revenue (RFB) CNPJ open data, filters companies opened within a given period, and estimates how many qualify as **startups** using a heuristic scoring model.
 
-Currently powered by **Parquet** mirrors hosted on **Hugging Face** (`cnpjaberto/cnpj-dados-receita-brasil-2026-10`) for fast, reliable, low-memory processing via **PyArrow** and **Pandas**, with zero dependency on Google Cloud or unstable government HTTP servers.
+## Architecture & Fallback Strategy
 
----
+The pipeline is decoupled into `extract`, `transform`, and `load` stages so it can be run via CLI today and easily integrated into **Dagster** (`@asset`) later.
+
+1. **Extract (`src/extract.py`)**
+   - **Primary source:** Attempts to reach the official RFB open data server (`dadosabertos.rfb.gov.br`) and download monthly `.zip` CSV archives.
+   - **Automatic fallback:** If the RFB server is unreachable or times out, automatically switches to the **Hugging Face Parquet mirror** (`cnpjaberto/cnpj-dados-receita-brasil-2026-10`).
+   - Downloads shards into `data/extract/` and reuses locally cached files on subsequent runs.
+   - Explicitly filters out auxiliary domain tables (such as `qualificacoes_socios/`) so only `estabelecimentos`, `empresas`, and `socios` are downloaded.
+
+2. **Transform (`src/transform.py`)**
+   - Supports **both** `.parquet` (via PyArrow `iter_batches`) and RFB `.csv` (via Pandas `chunksize`) seamlessly to keep memory usage low.
+   - Filters headquarters (`identificador_matriz_filial == "1"`) opened within `--start` and `--end`.
+   - Joins company metadata (`razao_social`, `natureza_juridica`, `capital_social`) and aggregated partner records (`partner_count`, `has_corporate_partner`).
+   - Applies the **Startup Score** heuristic and exports matching companies to `data/transform/startups_<start>_to_<end>.csv`.
+
+3. **Load (`src/load.py`)**
+   - Aggregates identified startups by state (`uf`) and saves the summary to `data/load/summary_startups_<start>_to_<end>.csv`.
+
+## Startup Scoring Heuristic
+
+Companies scoring **`>= 4`** (`STARTUP_SCORE_THRESHOLD` in `src/config.py`) are classified as likely startups:
+
+| Signal | Points |
+| --- | :---: |
+| Primary CNAE in `CORE_TECH_CNAES` (SaaS, software, hosting, marketplaces, R&D) | `+3` |
+| Secondary CNAE in `CORE_TECH_CNAES` | `+1` |
+| Legal nature is LTDA (`2062`) or Privately Held S.A. (`2054`) | `+1` |
+| Legal nature is Individual Entrepreneur / MEI (`2135`) | `-3` |
+| 2 or more partners (co-founders) | `+2` |
+| Has at least one corporate partner (holding, accelerator, VC/FIP) | `+2` |
+| Startup keyword in trade/legal name (`tech`, `labs`, `cloud`, `pay`, `ai`, etc.) | `+1` |
 
 ## Project Structure
 
 ```text
 startup-pipeline/
 ├── data/
-│   ├── extract/        # Downloaded Parquet shards (cached locally)
-│   ├── transform/      # Cleaned & scored startups CSV per period
+│   ├── extract/        # Raw CSVs (RFB) or Parquet shards (Hugging Face)
+│   ├── transform/      # Cleaned startups CSV with calculated score
 │   └── load/           # Aggregated state (UF) summaries
 ├── src/
 │   ├── __init__.py
-│   ├── config.py       # Paths, HF repo ID, CNAEs, legal natures, and scoring rules
-│   ├── extract.py      # Dynamic Hugging Face Parquet discovery & download
-│   ├── transform.py    # Batched PyArrow reading, joining, and Startup Score
-│   └── load.py         # Aggregated summary generation by state (UF)
-├── main.py             # CLI entrypoint (ready to be wrapped in Dagster assets)
+│   ├── config.py       # URLs, repo ID, CNAEs, legal natures, scoring weights
+│   ├── extract.py      # RFB primary extractor + Hugging Face Parquet fallback
+│   ├── transform.py    # Batched CSV/Parquet filtering, joins, and scoring
+│   └── load.py         # State-level aggregation and export
+├── main.py             # CLI entrypoint
 └── requirements.txt
 ```
 
----
+## Setup
 
-## How It Works
-
-1. **Extract (`src/extract.py`)**
-   - Lists available `.parquet` files in the configured Hugging Face dataset repository (`cnpjaberto/cnpj-dados-receita-brasil-2026-10`).
-   - Downloads the requested number of shards (`--max-parts`) for `estabelecimentos`, `empresas`, and `socios` into `data/extract/`.
-   - Uses local caching: if a shard already exists locally, the download is skipped.
-2. **Transform (`src/transform.py`)**
-   - Streams Parquet files in batches (`batch_size=200_000`) using PyArrow to keep RAM usage low.
-   - Filters `estabelecimentos` to **headquarters** (`identificador_matriz_filial == "1"`) opened within `--start` and `--end`.
-   - Joins matching records with `empresas` (legal nature, corporate name) and aggregated `socios` (partner count, corporate partner flag).
-   - Calculates a heuristic **`startup_score`** and keeps rows with `startup_score >= 4`.
-3. **Load (`src/load.py`)**
-   - Reads the transformed CSV from `data/transform/`.
-   - Aggregates total likely startups by state (`uf`) and writes the summary CSV to `data/load/`.
-
----
-
-## Startup Scoring Heuristic
-
-Because official CNPJ data does not include an `is_startup` flag, the pipeline applies a configurable point system defined in `src/config.py`:
-
-| Rule | Condition | Points |
-| :--- | :--- | :---: |
-| Primary CNAE | In `CORE_TECH_CNAES` (SaaS, software, portals, marketplaces, R&D) | `+3` |
-| Secondary CNAE | Contains a `CORE_TECH_CNAES` code | `+1` |
-| Legal Nature | `LTDA` (`2062`) or `S.A. Fechada` (`2054`) | `+1` |
-| MEI / Individual | `2135` (high freelancer/PJ noise) | `-3` |
-| Co-founders | `partner_count >= 2` | `+2` |
-| Corporate Partner | At least one PJ partner (e.g., holding, fund, accelerator) | `+2` |
-| Name Keywords | Matches tech/startup keywords (`tech`, `labs`, `app`, `cloud`, `pay`, `ai`, etc.) | `+1` |
-
-**Threshold:** `startup_score >= 4`
-
----
-
-## Setup & Usage
-
-### 1. Install dependencies
 ```bash
+python -m venv .venv
+source .venv/bin/activate  # On Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 ```
 
-### 2. Run a quick test (1 shard per dataset)
+## Usage
+
+**Quick test (1 shard per dataset):**
 ```bash
 python main.py --start 2026-01-01 --end 2026-01-31 --max-parts 1
 ```
 
-### 3. Run the full dataset (up to 10 shards per dataset)
+**Full run (all 10 shards):**
 ```bash
 python main.py --start 2026-01-01 --end 2026-01-31 --max-parts 10
 ```
 
-### Optional CLI flags
-- `--repo-id`: Override the Hugging Face dataset repository ID.
-- `--max-parts`: Number of Parquet shards to download per dataset (default: `10`).
+**Custom Hugging Face mirror repo:**
+```bash
+python main.py --start 2026-01-01 --end 2026-01-31 --repo-id cnpjaberto/cnpj-dados-receita-brasil-2026-09
+```
 
----
+### CLI Arguments
+
+| Argument | Required | Default | Description |
+| --- | :---: | --- | --- |
+| `--start` | Yes | — | Start date (`YYYY-MM-DD`) |
+| `--end` | Yes | — | End date (`YYYY-MM-DD`) |
+| `--repo-id` | No | `cnpjaberto/cnpj-dados-receita-brasil-2026-10` | Hugging Face fallback dataset ID |
+| `--max-parts` | No | `10` | Max number of shards per dataset |
 
 ## Outputs
 
 - **Transformed data:** `data/transform/startups_<start>_to_<end>.csv`
 - **State summary:** `data/load/summary_startups_<start>_to_<end>.csv`
-
----
-
-## Roadmap
-
-- Fix `socios` file matching in `src/extract.py` to avoid picking up `qualificacoes_socios/qualificacoes.parquet`.
-- Add strict `dropna`/numeric casting to remove Pandas `FutureWarning` messages.
-- Wrap `run_extract`, `run_transform`, and `save_summary` as **Dagster `@asset`** definitions with period partitions.
